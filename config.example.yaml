@@ -30,6 +30,14 @@ llama:
   # It is never sent to ComfyUI and never written to the log. Empty = llama-server has no key.
   # If the file/variable cannot be read, the proxy refuses to start instead of running without a key.
   api_key: ""
+  # Size of one context token in llama's KV cache, in KB: only used to show the cache weight on the
+  # status page ("*" = all models, or a model name). Find it in llama-server's log at model load:
+  # from "llama_kv_cache: size = X MiB (N cells ...)" it is X * 1024 / N. Empty = show tokens only.
+  # kv_kb_per_token: { "*": 17 }
+  # Fixed part of the cache per conversation, MB: recurrent state of hybrid models (Qwen3.5+) or the
+  # sliding-window cache of Gemma. tools/kvcalc.py computes both kv_kb_per_token and kv_fixed_mb for
+  # every model in your models.ini by reading the GGUF headers.
+  # kv_fixed_mb: { "*": 0 }
 
 proxy:
   comfyui_port: 8188
@@ -63,6 +71,25 @@ queue:
   # Hard cap: the hold never delays a ComfyUI task longer than this many seconds since it was
   # queued (a llama request that is actually running is not interrupted). -1 = no cap.
   comfy_max_wait: 3600
+  # Addresses/subnets whose ComfyUI requests never wait for the hold (e.g. an agent host that uses
+  # llama and ComfyUI from different addresses). The hold is already skipped automatically when the
+  # client asking for ComfyUI is the only one working with llama (it waits for the image anyway).
+  hold_skip_clients: []
+
+# Save llama's context cache to disk (see README, "Context cache on disk").
+# Off by default. First version: only models with parallel = 1.
+persist:
+  enabled: false
+  param: "gpu_cache"          # body field that switches it on (1, true or any value); the proxy removes it before llama
+  key_header: "X-OpenWebUI-Chat-Id"  # dialog key = this header (needs ENABLE_FORWARD_USER_INFO_HEADERS=true in Open WebUI);
+                              # without the header a non-flag value of param is the key (agent-main); "off" = ignore the header
+  models: []                  # optional whitelist (names as in models.ini); empty or "*" = every model with parallel = 1 and slot-save-path
+  restore: true               # false = only save
+  min_tokens: 8000            # shorter contexts are not saved
+  min_growth_tokens: 2000     # do not rewrite a snapshot if the dialog grew less than this
+  max_dir_gb: 20              # snapshot size limit, oldest are deleted first
+  load_timeout: 180           # seconds: model load + restore
+  save_timeout: 120           # seconds: one save
 
 gpu:
   release_timeout: 30          # how long to wait for a soft unload before SIGKILL

@@ -169,8 +169,16 @@ func (s *Server) noteBackendRejected(where string) {
 
 // ---- проверка ключа у клиентов ----
 
+// publicExact — пути, которые сам llama-server отдаёт без ключа (по его исходникам):
+// проверка здоровья, список моделей и совместимость с Ollama. Прокси повторяет это правило,
+// чтобы веб-интерфейс llama.cpp вёл себя так же, как без прокси. Только GET/HEAD.
+// /props, /slots и остальной API по-прежнему требуют ключ.
+var publicExact = map[string]bool{
+	"/health": true, "/v1/health": true, "/models": true, "/v1/models": true, "/api/tags": true,
+}
+
 // apiPrefixes — пути API llama-server: к ним ключ нужен всегда. Остальное при GET (статика
-// веб-интерфейса) остаётся публичным, как и у самого llama-server, иначе страница не откроется.
+// веб-интерфейса) остаётся публичным, иначе страница не откроется.
 var apiPrefixes = []string{
 	"/v1", "/api/", "/props", "/slots", "/models", "/tokenize", "/detokenize", "/embedding",
 	"/completion", "/chat", "/infill", "/rerank", "/lora", "/apply-template", "/metrics",
@@ -182,11 +190,11 @@ func isPublicLlamaRequest(r *http.Request) bool {
 		return true
 	}
 	p := r.URL.Path
-	if p == "/health" || p == "/v1/health" {
-		return true
-	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
+	}
+	if publicExact[p] {
+		return true
 	}
 	for _, pre := range apiPrefixes {
 		if strings.HasPrefix(p, pre) {
@@ -196,12 +204,17 @@ func isPublicLlamaRequest(r *http.Request) bool {
 	return true // статика веб-интерфейса
 }
 
+// bearerToken достаёт ключ клиента так же, как llama-server: из Authorization (с префиксом
+// Bearer или без него), а если заголовка нет, из X-Api-Key.
 func bearerToken(r *http.Request) string {
 	h := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
-		return strings.TrimSpace(h[7:])
+	if h == "" {
+		h = strings.TrimSpace(r.Header.Get("X-Api-Key"))
 	}
-	return ""
+	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		h = strings.TrimSpace(h[7:])
+	}
+	return h
 }
 
 // valid сравнивает ключ со всеми допустимыми за постоянное время (без раннего выхода).

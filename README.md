@@ -130,6 +130,17 @@ Rules:
 
 Keep in mind that without `kv-unified`, `ctx-size` is split between the slots, so each request gets a smaller context. Check `total_slots` and the slot context size in your build's `/props`.
 
+## Context cache on disk
+
+When ComfyUI takes the GPU the model is unloaded and the dialog's KV cache is lost; a long agent context then has to be processed again. With `persist.enabled` the proxy saves the slot to disk before the unload and restores it before the first request of the same dialog.
+
+- **The body field `persist.param` (default `gpu_cache`) switches it on** for a request; in Open WebUI set it in the model's *custom parameters* (value `1`, `true` or anything; `0`, `false`, `off` and empty mean off). The proxy removes the field before the request reaches llama. No field means nothing is saved or restored for that request.
+- **The dialog key is the chat id.** Open WebUI sends it in the `X-OpenWebUI-Chat-Id` header when it runs with `ENABLE_FORWARD_USER_INFO_HEADERS=true` (`persist.key_header`, `off` to ignore it). Without that header a non-flag value of the field is the key, so an agent can name its dialogs: `agent-main`, `agent-sub1`. A flag value (`1`, `true`) with no header gives no key and a log line.
+- **When it saves:** when the model is unloaded, when another model is requested, and when a request with another key (or without a key) is about to overwrite the slot. Never after idle time. Contexts shorter than `min_tokens` are skipped, and a snapshot is not rewritten if the dialog grew by less than `min_growth_tokens`.
+- **When it restores:** before the first request after the model loads or the key changes, and only if the start of the dialog (system prompt without digits + first user message), the model settings (file, `ctx-size`, cache types, `parallel`) and the model file size all match.
+- Slots are called **directly on the model's child process** (the router loses the query string of a forwarded POST). Its port and `--slot-save-path` are read from `status.args` in `GET /models`, so the model needs `slot-save-path` in `models.ini` and the proxy must be able to read, write and delete in that directory. Files are `gpuproxy-<model>__<key>.<ns>.bin` plus a `.json`, mode 600, one generation per dialog; the directory is capped by `max_dir_gb`.
+- **Limits:** models with `parallel = 1` and a `slot-save-path` only (others are skipped with a log line); `persist.models` is an optional whitelist, empty or `*` means every model that passes those checks; if llama is killed by MemGuard the cache is already gone and cannot be saved; models with `mmproj`/MTP are not verified. The status page shows the key in the queue row, a "Cache on disk" block with the snapshots and the latest events.
+
 ## Authentication for llama.cpp (Bearer key)
 
 If `llama-server` runs with `--api-key`, the proxy has to present that key. There are two separate settings:
@@ -161,7 +172,8 @@ Do not put the key into a file you commit. `*.key` and `config.yaml` are in `.gi
 | `queue.task_timeout` | Ceiling for one task. Fires only if someone is waiting behind it. |
 | `queue.exec_idle_timeout` | No data from the backend for this many seconds: abort the request. Also only if someone is waiting. For long contexts set it generously: processing a 90k-token prompt can stay silent for minutes. |
 | `queue.comfy_idle_timeout` | Maximum ComfyUI generation time. |
-| `queue.llama_hold` | Keep llama's context cache: after its last request llama holds the GPU this many seconds before handing it to ComfyUI, and agent requests may overtake a waiting ComfyUI task. 0 = off. |
+| `queue.llama_hold` | Keep llama's context cache: after its last request llama holds the GPU this many seconds before handing it to ComfyUI, and its clients' requests may overtake a waiting ComfyUI task. 0 = off. The hold is only applied when llama has **another** client than the one asking for ComfyUI: if an agent requests the generation itself, it waits for the image and sends no llama requests meanwhile, so the GPU is handed over at once (llama's cache is unloaded at the hand-over either way). Clients are told apart by address. |
+| `queue.hold_skip_clients` | Addresses/subnets whose ComfyUI requests never wait for the hold (for example an agent host that talks to llama and ComfyUI from different addresses). |
 | `queue.comfy_max_wait` | Hard cap on that hold: a ComfyUI task is never delayed by it for longer than this many seconds since it was queued (default 3600; a llama request that is actually running is not interrupted). |
 | `gpu.sacrifice` | Process names (prefix match, e.g. `Godot`) that MemGuard stops first when RAM is critically low, before touching llama. Containers, the proxy and the services' own units are never touched. Unsaved work in those programs is lost. |
 
@@ -187,13 +199,19 @@ The page polls the status every 2 seconds, loads nothing from external addresses
 
 Tokens per second are computed by peeking at llama's response as it passes through (without modifying it): a live rate over a sliding window, and a final figure from the `timings` field of the last chunk. If a client asks for a compressed response, no numbers appear, but proxying is unaffected.
 
+### Why a task waits, memory, and the cache weight
+
+- **Reason for waiting.** A waiting row says why: `llama is keeping the GPU to preserve its context cache` (with the time left until `queue.comfy_max_wait`), `waiting for a free slot of the model`, `waiting for running llama requests to finish`, or `low free RAM`. The llama card also shows how long llama will still hold the GPU for its cache (`queue.llama_hold`).
+- **Memory.** Under the memory meters the page draws the free-RAM trend for the last 15 minutes and lists the heaviest processes (marking containers and showing the systemd unit), and each service card shows the RAM its unit's processes hold. Sampling is one pass over `/proc` every 5 seconds.
+- **Context in llama's cache.** The llama card lists, per client, how many tokens of context llama holds after its latest request (for example `open-webui  57,200 tokens ≈ 1.1 GiB`). The token count is exact and free: llama-server reports `cache_n + prompt_n + predicted_n` in the `timings` of every response, and the proxy only reads it. The weight is `tokens × KB per token + a fixed part per conversation`, and the proxy cannot measure those itself, so set them in `llama.kv_kb_per_token` and `llama.kv_fixed_mb` (`"*"` for all models, or per model name). The fixed part is the recurrent state of hybrid models (Qwen3.5 and similar) or the sliding-window cache of Gemma. **`tools/kvcalc.py` computes both for every model in your `models.ini`** by reading only the GGUF headers (nothing is loaded, llama-server keeps running): `python3 tools/kvcalc.py --models-ini /path/to/models.ini` prints a table and a ready-to-paste YAML block. It takes the cache types (`cache-type-k/v`) from the same file. Without these settings only tokens are shown. **The formulas underestimate hybrid models:** on Estragon-9B (Qwen3.5-style) the formula gave 17 KB/token and 50 MB, while two real slot saves gave 26.2 KB/token and 247 MB. For models you intend to save, calibrate from real saves instead: `python3 tools/kvcalc.py --fit TOKENS1:BYTES1 TOKENS2:BYTES2 --name MODEL` (`n_saved` and `n_written` come from llama-server's answer to `action=save`, taken at two different context lengths). Entries are per model and client rather than per slot, and they are dropped when the model is unloaded.
+
 ### Queue view and removing tasks
 
 The "Queue" block of the status page shows what is going on right now: running requests, a service switch in progress, requests waiting for a free slot, and requests queued behind them. Each row shows the service and model, the client address (taken from `X-Forwarded-For` behind Caddy), the request size (a huge one is usually an agent with a long context) and the waiting time.
 
 - **Remove** takes a waiting or queued task out of the queue. Its client gets `503 request removed from the queue by the administrator` instead of hanging.
 - **Stop** (with a confirmation) aborts a running llama request; the generation is cancelled on the backend side.
-- A running ComfyUI generation cannot be stopped from here (stop it in ComfyUI). A ComfyUI prompt removed from the queue simply never runs: ComfyUI's own page keeps showing it as pending.
+- **Stop on a running ComfyUI generation** (with a confirmation) asks ComfyUI to interrupt it (`/interrupt` with the `prompt_id`, and removes the prompt from ComfyUI's own queue too) and releases the proxy's slot as soon as ComfyUI is idle, **without unloading its models**, which the next task can reuse. If ComfyUI does not become idle within 30 seconds, the proxy falls back to its usual forced interruption. If ComfyUI does not answer, the page reports an error. A ComfyUI prompt removed from the queue before it started simply never runs: ComfyUI's own page keeps showing it as pending.
 
 **Where a request came from.** Besides the IP address, a row can show a name you give it (`dashboard.clients`: exact addresses or subnets, e.g. `172.17.0.0/16: Docker`), otherwise the host name from reverse DNS (looked up in the background and cached; `resolve_hostnames: false` turns it off), for Docker clients, the container name taken from Docker itself (`dashboard.docker_socket`, read-only, refreshed automatically, so it survives containers being recreated with new addresses; the service user needs access to the socket: run as root or add it to the `docker` group), the application guessed from the `User-Agent` (browser, aiohttp, curl, ...; hover the line to see the full string), and the endpoint if it is not the usual chat one.
 

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestMeter(t *testing.T) {
@@ -33,3 +36,64 @@ func TestMeter(t *testing.T) {
 		t.Fatal("hasText")
 	}
 }
+
+func sse(content string) []byte {
+	b, _ := json.Marshal(content)
+	return []byte(`data: {"choices":[{"index":0,"delta":{"content":` + string(b) + `}}]}` + "\n\n")
+}
+
+func TestLiveText(t *testing.T) {
+	var m tokenMeter
+	lt := newLiveText(40)
+	f := m.newFeed()
+	f.sink = lt
+
+	for _, w := range []string{"Привет", ", ", "мир", "! ", "Это ", "живой ", "текст."} {
+		f.feed(sse(w))
+	}
+	got, thinking := lt.snapshot()
+	if got != "Привет, мир! Это живой текст." || thinking {
+		t.Fatalf("короткий текст целиком: %q thinking=%v", got, thinking)
+	}
+
+	// длинный: остаётся только хвост с «…», обрезка не ломает кириллицу
+	for i := 0; i < 200; i++ {
+		f.feed(sse("слово "))
+	}
+	got, _ = lt.snapshot()
+	if !strings.HasPrefix(got, "…") || len([]rune(got)) > 41 || !utf8.ValidString(got) || !strings.HasSuffix(got, "слово ") && !strings.HasSuffix(got, "слово") {
+		t.Fatalf("хвост: %q", got)
+	}
+
+	// рассуждение помечается; чанк, разрезанный посреди строки, разбирается
+	rc := []byte(`data: {"choices":[{"delta":{"reasoning_content":"думаю"}}]}` + "\n")
+	f.feed(rc[:25])
+	f.feed(rc[25:])
+	if _, th := lt.snapshot(); !th {
+		t.Fatal("reasoning_content должен давать thinking=true")
+	}
+	// родной формат /completion
+	f.feed([]byte(`data: {"content":"native"}` + "\n"))
+	if got, th := lt.snapshot(); th || !strings.HasSuffix(got, "native") {
+		t.Fatalf("родной формат: %q %v", got, th)
+	}
+
+	// без sink ничего не разбирается и не падает
+	f2 := m.newFeed()
+	f2.feed(sse("x"))
+}
+
+func benchFeed(b *testing.B, sink *liveText) {
+	var m tokenMeter
+	f := m.newFeed()
+	f.sink = sink
+	chunk := []byte(`data: {"choices":[{"index":0,"delta":{"content":" generated"}}],"created":1730000000,"id":"chatcmpl-AbC123","model":"some-model","system_fingerprint":"b1234-abcdef","object":"chat.completion.chunk"}` + "\n\n")
+	b.ReportAllocs()
+	b.SetBytes(int64(len(chunk)))
+	for i := 0; i < b.N; i++ {
+		f.feed(chunk)
+	}
+}
+
+func BenchmarkFeedWithoutText(b *testing.B) { benchFeed(b, nil) }
+func BenchmarkFeedWithText(b *testing.B)    { benchFeed(b, newLiveText(240)) }

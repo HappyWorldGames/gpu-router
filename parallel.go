@@ -77,7 +77,16 @@ func (s *Server) memTooLowToJoin() (bool, int) {
 // someoneWaits — за идущей задачей кто-то ждёт своей очереди: либо лежит в очереди,
 // либо воркер уже взял его и держит в admit() (ждёт слот или конец идущих запросов).
 func (s *Server) someoneWaits() bool {
-	return s.queueLen() > 0
+	s.tasksMu.Lock()
+	defer s.tasksMu.Unlock()
+	for _, t := range s.tasks {
+		// Задача, которую мы сами придержали ради кэша llama, из-за которой нельзя
+		// обрывать чужие запросы по таймаутам: её ожидание добровольное.
+		if st := t.state.Load(); (st == stQueued || st == stWaiting) && !t.held.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // waitDoneOrLimit ждёт конец задачи. Потолок task_timeout нужен, чтобы зависшая задача
@@ -148,12 +157,15 @@ func (s *Server) admit(t *Task) bool {
 	memLogged := false
 	for {
 		if t.abandoned() {
+			t.reason.Store(reasonNone)
 			log.Printf("[Queue] %s: клиент ушёл, пропускаем", s.name(t.Service))
 			return true
 		}
 		if s.llamaInflight == 0 {
+			t.reason.Store(reasonNone)
 			return false
 		}
+		reason := reasonDrain // по умолчанию: ждёт конца идущих запросов llama
 		if t.Service == "llama" && t.Model != "" && t.Model == s.llamaModel {
 			limit := s.ini.parallelFor(t.Model)
 			s.llamaLimit = limit
@@ -168,13 +180,20 @@ func (s *Server) admit(t *Task) bool {
 				n := s.llamaInflight
 				start := time.Now()
 				t.state.Store(stRunning)
+				t.reason.Store(reasonNone)
 				close(t.Turn)
 				go s.watchLlama(t, start, 0)
 				log.Printf("[Start] LLAMA — параллельно с идущими (%d из %d слотов), ждал %v, модель %s%s",
 					n, limit, time.Since(t.EnqueuedAt).Round(time.Millisecond), t.Model, s.memSuffix())
 				return true
 			}
+			if s.llamaInflight >= limit {
+				reason = reasonSlot
+			} else if lowRAM {
+				reason = reasonMem
+			}
 		}
+		t.reason.Store(reason)
 		if !logged {
 			logged = true
 			t.state.Store(stWaiting)
@@ -191,6 +210,7 @@ func (s *Server) admit(t *Task) bool {
 // startLlamaGroup регистрирует первый запрос группы (GPU уже подготовлен).
 func (s *Server) startLlamaGroup(t *Task, taskStart, prepDone time.Time) {
 	limit := s.ini.parallelFor(t.Model)
+	s.ctxTrack.dropOtherModels(t.Model) // другая модель = прежний кэш выгружен router'ом
 	s.mu.Lock()
 	s.llamaInflight = 1
 	s.llamaModel = t.Model
@@ -217,6 +237,12 @@ func (s *Server) watchLlama(t *Task, taskStart time.Time, prep time.Duration) {
 		s.activeReady = false
 	}
 	s.lastUsed["llama"] = time.Now()
+	if s.llamaSeen == nil {
+		s.llamaSeen = map[string]time.Time{}
+	}
+	if t.Client != "" {
+		s.llamaSeen[t.Client] = time.Now() // клиент закончил запрос: он мог просто уйти в паузу
+	}
 	s.dirty["llama"] = true
 	s.cond.Broadcast()
 	s.mu.Unlock()

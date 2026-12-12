@@ -232,12 +232,17 @@ func TestAuthMiddleware(t *testing.T) {
 		{"POST", "/v1/chat/completions", "Bearer REAL-LLAMA-KEY", 200}, // ключ самого llama
 		{"POST", "/v1/chat/completions", "bearer client-two", 200},     // отдельный ключ клиента, схема без учёта регистра
 		{"POST", "/completion", "", 401},
-		{"GET", "/v1/models", "", 401},
+		{"GET", "/v1/models", "", 200}, // как у самого llama-server: список моделей без ключа
+		{"GET", "/models", "", 200},
+		{"GET", "/api/tags", "", 200},
+		{"POST", "/models", "", 401},    // публичность только для GET/HEAD
+		{"GET", "/models/sse", "", 401}, // а это уже не список моделей
 		{"GET", "/props", "", 401},
 		{"GET", "/slots", "Bearer client-two", 200},
 		{"GET", "/status", "", 401},
 		{"GET", "/health", "", 200}, // публичные, как у самого llama-server
 		{"GET", "/v1/health", "", 200},
+		{"GET", "/props", "Bearer client-two", 200},
 		{"GET", "/", "", 200}, // статика веб-интерфейса
 		{"GET", "/assets/index.js", "", 200},
 		{"OPTIONS", "/v1/chat/completions", "", 200}, // CORS preflight
@@ -247,6 +252,22 @@ func TestAuthMiddleware(t *testing.T) {
 			t.Errorf("require=on %s %s auth=%q -> %d, want %d", tc.method, tc.path, tc.auth, code, tc.want)
 		}
 	}
+	// ключ можно прислать и в X-Api-Key (llama-server это принимает), и без префикса Bearer
+	reqX := httptest.NewRequest("GET", "/props", nil)
+	reqX.Header.Set("X-Api-Key", "client-two")
+	recX := httptest.NewRecorder()
+	on.ServeHTTP(recX, reqX)
+	if recX.Code != 200 {
+		t.Errorf("X-Api-Key: %d", recX.Code)
+	}
+	reqRaw := httptest.NewRequest("GET", "/props", nil)
+	reqRaw.Header.Set("Authorization", "client-two")
+	recRaw := httptest.NewRecorder()
+	on.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != 200 {
+		t.Errorf("Authorization без Bearer: %d", recRaw.Code)
+	}
+
 	// ответ 401 в формате OpenAI и с WWW-Authenticate
 	rec := httptest.NewRecorder()
 	on.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", nil))

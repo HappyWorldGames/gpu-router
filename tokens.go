@@ -45,6 +45,9 @@ type tokenFeed struct {
 	m       *tokenMeter
 	pending []byte
 	sink    *liveText // nil = живой текст выключен: разбирать содержимое чанков не нужно
+	// ctxTokens — число токенов в слоте после ответа (cache_n + prompt_n + predicted_n из timings);
+	// 0, пока llama не прислала timings.
+	ctxTokens int
 }
 
 func (m *tokenMeter) newFeed() *tokenFeed { return &tokenFeed{m: m} }
@@ -57,7 +60,7 @@ func (f *tokenFeed) feed(p []byte) {
 		if i < 0 {
 			break
 		}
-		f.m.line(f.pending[:i], f.sink)
+		f.m.line(f.pending[:i], f.sink, &f.ctxTokens)
 		f.pending = f.pending[i+1:]
 	}
 	if len(f.pending) > tokMaxLine {
@@ -69,12 +72,12 @@ func (f *tokenFeed) feed(p []byte) {
 // (не-стримовый ответ llama — это один JSON без \n).
 func (f *tokenFeed) end() {
 	if len(f.pending) > 0 {
-		f.m.line(f.pending, f.sink)
+		f.m.line(f.pending, f.sink, &f.ctxTokens)
 		f.pending = f.pending[:0]
 	}
 }
 
-func (m *tokenMeter) line(b []byte, sink *liveText) {
+func (m *tokenMeter) line(b []byte, sink *liveText, ctxTokens *int) {
 	b = bytes.TrimSpace(b)
 	b = bytes.TrimPrefix(b, []byte("data:"))
 	b = bytes.TrimSpace(b)
@@ -94,12 +97,20 @@ func (m *tokenMeter) line(b []byte, sink *liveText) {
 	if bytes.Contains(b, []byte(`"timings"`)) {
 		var v struct {
 			Timings struct {
+				CacheN      int     `json:"cache_n"`
+				PromptN     int     `json:"prompt_n"`
 				PredictedN  int     `json:"predicted_n"`
 				PredictedPS float64 `json:"predicted_per_second"`
 				PromptPS    float64 `json:"prompt_per_second"`
 			} `json:"timings"`
 		}
-		if json.Unmarshal(b, &v) == nil && (v.Timings.PredictedPS > 0 || v.Timings.PromptPS > 0) {
+		if json.Unmarshal(b, &v) != nil {
+			return
+		}
+		if n := v.Timings.CacheN + v.Timings.PromptN + v.Timings.PredictedN; n > 0 && ctxTokens != nil {
+			*ctxTokens = n
+		}
+		if v.Timings.PredictedPS > 0 || v.Timings.PromptPS > 0 {
 			m.mu.Lock()
 			m.lastTPS, m.lastPromptTPS = v.Timings.PredictedPS, v.Timings.PromptPS
 			m.lastTokens, m.lastAt = v.Timings.PredictedN, time.Now()

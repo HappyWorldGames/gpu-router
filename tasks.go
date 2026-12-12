@@ -234,7 +234,8 @@ type dashTask struct {
 	ID        string `json:"id"`
 	Service   string `json:"service"`
 	Model     string `json:"model,omitempty"`
-	State     string `json:"state"` // queued | waiting | preparing | running
+	CacheKey  string `json:"cache_key,omitempty"` // ключ диалога для кэша на диске (persist.param)
+	State     string `json:"state"`               // queued | waiting | preparing | running
 	Client    string `json:"client,omitempty"`
 	Name      string `json:"client_name,omitempty"` // своё название или имя из DNS
 	App       string `json:"app,omitempty"`         // "browser" или имя библиотеки/приложения
@@ -290,12 +291,11 @@ func (s *Server) listTasks() []dashTask {
 			text, thinking = t.Live.snapshot()
 		}
 		out = append(out, dashTask{
-			ID: t.ID, Service: t.Service, Model: t.Model, State: stateName(st), Client: t.Client,
+			ID: t.ID, Service: t.Service, Model: t.Model, CacheKey: t.CacheKey, State: stateName(st), Client: t.Client,
 			Name: s.clientName(t.Client), App: appFromUA(t.UA), UA: t.UA, Path: t.Path,
 			Text: text, Thinking: thinking, Reason: reason, ReasonSec: reasonSec,
 			AgeSec: int(time.Since(t.EnqueuedAt).Seconds()), SizeKB: len(t.Body) / 1024,
-			// Идущую задачу ComfyUI отсюда не прерываем (у неё свой механизм остановки в самом ComfyUI).
-			CanCancel: allowed && !(t.Service == "comfyui" && st == stRunning),
+			CanCancel: allowed,
 		})
 	}
 	return out
@@ -315,13 +315,51 @@ func (s *Server) cancelTask(id, who string) (int, string) {
 	}
 	st := t.state.Load()
 	if t.Service == "comfyui" && st == stRunning {
-		return http.StatusConflict, "идущую генерацию ComfyUI останавливайте в самом ComfyUI"
+		return s.stopComfyRunning(t, who)
 	}
 	t.kicked.Store(true)
 	t.Cancel()
 	log.Printf("[Admin] %s снят(а) с очереди со страницы состояния: задача %s, модель %q, клиент %s, состояние %s, шла %ds (запрос от %s)",
 		s.name(t.Service), t.ID, t.Model, t.Client, stateName(st), int(time.Since(t.EnqueuedAt).Seconds()), who)
 	s.dash.invalidate()
+	return http.StatusOK, "ok"
+}
+
+// comfyStopGrace — сколько ждём, пока ComfyUI освободится после /interrupt; потом принуждаем.
+var comfyStopGrace = 30 * time.Second
+
+// stopComfyRunning останавливает идущую генерацию ComfyUI: просит ComfyUI прервать её (/interrupt
+// с prompt_id, а также убирает её из очереди самого ComfyUI) и отпускает слот штатным путём,
+// как только ComfyUI освободится, без выгрузки моделей (они пригодятся следующей задаче).
+// Если за comfyStopGrace ComfyUI не освободился, срабатывает обычное принудительное прерывание.
+func (s *Server) stopComfyRunning(t *Task, who string) (int, string) {
+	body := map[string]interface{}{}
+	if t.PromptID != "" {
+		body["prompt_id"] = t.PromptID // новые версии ComfyUI прервут только эту генерацию
+	}
+	code, _, err := s.call("POST", s.Config.comfyURL("/interrupt"), body, 5*time.Second)
+	if err != nil {
+		return http.StatusBadGateway, "ComfyUI не ответил на /interrupt: " + err.Error()
+	}
+	if code < 200 || code >= 300 {
+		return http.StatusBadGateway, fmt.Sprintf("ComfyUI ответил на /interrupt кодом %d", code)
+	}
+	if t.PromptID != "" { // если задача ещё не начала выполняться внутри ComfyUI, убираем её из его очереди
+		s.call("POST", s.Config.comfyURL("/queue"), map[string]interface{}{"delete": []string{t.PromptID}}, 5*time.Second)
+	}
+	t.kicked.Store(true)
+	log.Printf("[Admin] ComfyUI: идущая генерация %s остановлена со страницы состояния (задача %s, клиент %s, шла %ds, запрос от %s)",
+		t.PromptID, t.ID, t.Client, int(time.Since(t.EnqueuedAt).Seconds()), who)
+	s.dash.invalidate()
+	grace := comfyStopGrace // читаем сразу, до запуска горутины
+	go func() {
+		select {
+		case <-t.Done:
+		case <-time.After(grace):
+			log.Printf("[Admin] ComfyUI: %s не освободился за %v после /interrupt — прерываю принудительно", t.PromptID, grace)
+			t.Cancel() // runComfyTask дальше сам выгрузит/убьёт ComfyUI штатным путём
+		}
+	}()
 	return http.StatusOK, "ok"
 }
 

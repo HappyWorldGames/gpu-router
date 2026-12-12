@@ -46,6 +46,14 @@ type BackendCfg struct {
 	// parallel каждой модели: столько запросов к ней прокси пускает одновременно.
 	// Пусто = параллельные запросы выключены (строго по одному, как раньше).
 	ModelsINI string `yaml:"models_ini"`
+	// KVKBPerToken (только llama): сколько КБ занимает один токен контекста в кэше (ключ "*" = для
+	// всех моделей, либо имя модели). Нужен только для показа веса кэша на странице; найти его можно
+	// по строке «llama_kv_cache: size = X MiB (N cells ...)» в логе llama-server: X * 1024 / N.
+	KVKBPerToken map[string]float64 `yaml:"kv_kb_per_token"`
+	// KVFixedMB (только llama): постоянная часть кэша на один диалог в МБ, не зависящая от длины
+	// контекста: состояние рекуррентных слоёв у гибридных моделей (Qwen3.5+) и окно скользящего
+	// внимания у Gemma. Ключи как у kv_kb_per_token. tools/kvcalc.py считает оба значения.
+	KVFixedMB map[string]float64 `yaml:"kv_fixed_mb"`
 	// APIKey (только llama): ключ, с которым прокси ходит в llama-server, запущенный с --api-key.
 	// Значение, env:ИМЯ или file:/путь (см. auth.go). Пусто = llama-server без ключа.
 	APIKey string `yaml:"api_key"`
@@ -77,6 +85,10 @@ type Config struct {
 		// LlamaHold: сколько секунд после последнего запроса llama «держит» GPU, не отдавая его
 		// ComfyUI (чтобы не терять кэш контекста между запросами агента). 0 = выключено.
 		LlamaHold int `yaml:"llama_hold"`
+		// HoldSkipClients: адреса/подсети, чьи запросы к ComfyUI не ждут удержания llama (например,
+		// машина агента). Само удержание и так не включается, если ComfyUI просит тот же клиент, что
+		// работает с llama; список нужен, когда агент ходит в llama и в ComfyUI с разных адресов.
+		HoldSkipClients []string `yaml:"hold_skip_clients"`
 		// ComfyMaxWait: жёсткий предел (сек), на который удержание может задержать задачу
 		// ComfyUI с момента постановки в очередь. По умолчанию 3600, -1 = без предела.
 		ComfyMaxWait int `yaml:"comfy_max_wait"`
@@ -104,6 +116,8 @@ type Config struct {
 		ShowText  bool `yaml:"show_text"`
 		TextChars int  `yaml:"text_chars"` // сколько последних символов показывать (по умолчанию 240)
 	} `yaml:"dashboard"`
+	// Persist — сохранение кэша контекста llama на диск (см. persist.go).
+	Persist PersistCfg `yaml:"persist"`
 	Logging struct {
 		Verbose  *bool `yaml:"verbose"`   // false = только важное; по умолчанию true
 		Requests *bool `yaml:"requests"`  // логировать входящие запросы (если verbose)
@@ -177,6 +191,7 @@ func loadConfig(path string) (*Config, error) {
 }
 
 func applyDefaults(cfg *Config) {
+	applyPersistDefaults(&cfg.Persist)
 	if cfg.ComfyUI.Host == "" {
 		cfg.ComfyUI.Host = "127.0.0.1"
 	}
@@ -338,6 +353,8 @@ type Task struct {
 	Err        error
 	PromptID   string
 	Model      string // llama: значение поля "model" из тела запроса
+	CacheKey   string // llama: ключ диалога из persist.param ("" = без ключа), см. persist.go
+	FP         string // llama: отпечаток начала диалога (только если есть ключ)
 
 	ID     string       // короткий номер задачи для страницы состояния
 	Client string       // кто прислал запрос (для показа)
@@ -399,9 +416,11 @@ type Server struct {
 	lastMemWarn    atomic.Int64 // unix-nano последнего предупреждения о нехватке ОЗУ
 	lastMemTrace   atomic.Int64 // unix-nano последней трассировки памяти во время задачи
 
-	auth   *authState // Bearer-ключи для llama (см. auth.go); nil = без авторизации
-	dash   dashCache  // кэш снимка для страницы состояния
-	tokens tokenMeter // скорость генерации llama (токенов/с), см. tokens.go
+	persist  persistMgr // сохранение кэша слота на диск (см. persist.go)
+	ctxTrack ctxTracker // сколько контекста в кэше llama (см. ctxcache.go)
+	auth     *authState // Bearer-ключи для llama (см. auth.go); nil = без авторизации
+	dash     dashCache  // кэш снимка для страницы состояния
+	tokens   tokenMeter // скорость генерации llama (токенов/с), см. tokens.go
 
 	mem         memSnap           // снимок памяти для страницы (см. sysmem.go)
 	clientExact map[string]string // свои названия клиентов: точные адреса (см. tasks.go)
@@ -411,6 +430,10 @@ type Server struct {
 
 	sacrificed []time.Time // когда MemGuard останавливал процессы из gpu.sacrifice (только memGuard)
 	deferred   []*Task     // задачи ComfyUI, отложенные удержанием llama (только воркер)
+
+	llamaSeen     map[string]time.Time // когда каждый клиент последний раз работал с llama (под mu)
+	holdSkipExact map[string]bool      // hold_skip_clients: точные адреса
+	holdSkipNets  []*net.IPNet         // и подсети
 
 	tasksMu sync.Mutex       // реестр задач для страницы состояния (см. tasks.go)
 	tasks   map[string]*Task // живые задачи по номеру
@@ -433,6 +456,7 @@ func NewServer(cfg *Config) *Server {
 	}
 	s.cond = sync.NewCond(&s.mu)
 	s.initClients()
+	s.initHold()
 	return s
 }
 
@@ -698,6 +722,7 @@ func (s *Server) Start() {
 	log.Printf("ComfyUI backend: %s:%s", s.Config.ComfyUI.Host, s.Config.ComfyUI.Port)
 	log.Printf("LLAMA   backend: %s:%s", s.Config.LLAMA.Host, s.Config.LLAMA.Port)
 	s.gpuSelfCheck()
+	s.persistStartupLog()
 
 	// --- ComfyUI-прокси ---
 	muxComfy := http.NewServeMux()
@@ -840,8 +865,29 @@ func (s *Server) gpuTask(service string) http.HandlerFunc {
 		}
 		if service == "llama" {
 			t.Model = requestModel(body)
+			if s.persistOn() && isGenPath(r.URL.Path) {
+				// ключ диалога читаем и убираем из тела: llama его не увидит
+				val, has, nb := extractCacheParam(body, s.Config.Persist.Param)
+				t.Body = nb
+				hdr := ""
+				if kh := s.Config.Persist.KeyHeader; kh != "" && !strings.EqualFold(kh, "off") {
+					hdr = r.Header.Get(kh)
+				}
+				var noHdr bool
+				t.CacheKey, noHdr = resolveCacheKey(val, has, hdr)
+				if noHdr && s.persist.warnOnce("nohdr") {
+					log.Printf("[Persist] в запросе %s=%s, но заголовка %s нет — кэш не сохраняется. В Open WebUI включите ENABLE_FORWARD_USER_INFO_HEADERS=true",
+						s.Config.Persist.Param, val, s.Config.Persist.KeyHeader)
+				}
+				if t.CacheKey != "" {
+					t.FP = requestFingerprint(t.Body)
+				}
+			}
 		}
 		t.ID, t.Client, t.UA = s.nextTaskID(), clientAddr(r), clipUA(r.UserAgent())
+		if service == "llama" {
+			s.touchLlamaClient(t.Client)
+		}
 		if service == "llama" && s.Config.Dashboard.ShowText {
 			t.Live = newLiveText(s.Config.Dashboard.TextChars)
 		}
@@ -1639,6 +1685,10 @@ func (s *Server) markClean(service string) {
 	s.mu.Lock()
 	s.dirty[service] = false
 	s.mu.Unlock()
+	if service == "llama" {
+		s.ctxTrack.clear() // модель выгружена — кэш контекста пропал
+		s.persist.resetSlot()
+	}
 }
 
 // gracefulRelease просит сервис отпустить VRAM его собственными средствами.
@@ -1649,6 +1699,7 @@ func (s *Server) gracefulRelease(service string) bool {
 		if err != nil || len(loaded) == 0 {
 			return false // llama недоступна или модели уже выгружены
 		}
+		s.persistBeforeUnload() // пока модель в памяти: сохранить кэш диалога
 		log.Printf("[Unload] Выгружаю модели LLAMA (%d): %v", len(loaded), loaded)
 		for _, id := range loaded {
 			code, _, err := s.call("POST", s.Config.llamaURL("/models/unload"),
@@ -1717,6 +1768,9 @@ func (s *Server) evict(service, why string) {
 	s.lastKill[service] = time.Now()
 	s.dirty[service] = false
 	s.mu.Unlock()
+	if service == "llama" {
+		s.persistKilled("evict")
+	}
 
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1782,6 +1836,10 @@ func pidsInUnit(unit string) []int {
 
 // killUnit — SIGKILL всем процессам сервиса. systemd поднимет его заново.
 func (s *Server) killUnit(service string) {
+	if service == "llama" {
+		s.ctxTrack.clear() // процессы убиты — кэш контекста пропал
+		s.persistKilled("killUnit")
+	}
 	unit := normUnit(s.Config.backend(service).Unit)
 	if unit == "" {
 		log.Printf("[MemGuard] %s: unit не задан — убить нечем", s.name(service))
@@ -2154,6 +2212,10 @@ func (s *Server) execBackend(t *Task) int {
 		t.Body = comfyPrepareBody(t.Body, t.PromptID)
 	}
 
+	if t.Service == "llama" {
+		s.persistBefore(t) // вернуть кэш диалога с диска / сохранить уходящий
+	}
+
 	ctx, cancel := context.WithCancel(t.Ctx)
 	defer cancel()
 
@@ -2239,7 +2301,12 @@ func (s *Server) execBackend(t *Task) int {
 	if t.Service == "llama" {
 		meter = s.tokens.newFeed()
 		meter.sink = t.Live
-		defer meter.end()
+		defer func() {
+			meter.end()
+			// сколько контекста теперь лежит в кэше слота (для страницы состояния)
+			s.ctxTrack.record(t.Model, t.Client, meter.ctxTokens)
+			s.persistAfter(t, meter.ctxTokens)
+		}()
 	}
 	for {
 		n, err := resp.Body.Read(buf)

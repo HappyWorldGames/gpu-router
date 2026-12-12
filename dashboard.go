@@ -57,6 +57,7 @@ type dashBackend struct {
 	UnitMB   *int       `json:"unit_mb,omitempty"`       // ОЗУ (RSS) процессов юнита сервиса
 	Auth     string     `json:"auth,omitempty"`          // llama: "client" (ключ проверяется у клиентов), "proxy" (ключ только у прокси), "" (без ключа)
 	AuthErr  bool       `json:"auth_error,omitempty"`    // llama: llama-server не принял ключ прокси
+	Contexts []dashCtx  `json:"contexts,omitempty"`      // llama: контекст в кэше по последним запросам
 }
 
 type dashStatus struct {
@@ -72,6 +73,7 @@ type dashStatus struct {
 	MemHist       []int           `json:"mem_history,omitempty"` // свободная ОЗУ, МБ (старые → новые)
 	MemHistStep   int             `json:"mem_history_step_sec,omitempty"`
 	MemTotalMB    int             `json:"mem_total_mb,omitempty"`
+	Persist       *dashPersist    `json:"persist,omitempty"` // кэш на диске (persist.go)
 	CancelEnabled bool            `json:"cancel_enabled"`
 	QueueMax      int             `json:"queue_max"`
 	GPUMode       string          `json:"gpu_mode"`
@@ -215,6 +217,8 @@ func (s *Server) buildDashStatus() *dashStatus {
 	st.LLAMA.Speed = &sp
 	st.LLAMA.Inflight, st.LLAMA.Model, st.LLAMA.Slots = inflight, lmodel, llimit
 	st.LLAMA.HoldLeft = int(s.holdLeft().Seconds())
+	st.LLAMA.Contexts = s.ctxList()
+	st.Persist = s.persistDash()
 	if a := s.auth; a != nil {
 		switch {
 		case a.require:

@@ -126,6 +126,26 @@ a { color: inherit; }
 .panel .detail { margin-top: 12px; min-height: 3em; color: var(--ink); }
 .panel .detail small { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; word-break: break-word; }
 
+.ctxbox { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; }
+.ctxbox:empty { display: none; }
+.ctxbox h3 { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+.ctxrow { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; }
+.ctxrow .who { overflow-wrap: anywhere; }
+.ctxrow .val { color: var(--muted); white-space: nowrap; text-align: right; }
+.qreason { margin-top: 4px; font-size: 13px; font-style: italic; color: var(--warn); }
+.qreason:empty { display: none; }
+.memx { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px 28px; margin-top: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 22px 18px; }
+.memx:empty { display: none; }
+.memx h3 { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 8px; }
+.spark { width: 100%; height: 56px; display: block; }
+.spark polyline { fill: none; stroke: var(--ink); stroke-width: 1.6; opacity: .8; vector-effect: non-scaling-stroke; }
+.spark line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.sparkcap { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.proc { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; margin-bottom: 6px; font-size: 14px; }
+.proc .nm { overflow-wrap: anywhere; }
+.proc .sz { color: var(--muted); white-space: nowrap; }
+.proc .bar { grid-column: 1 / -1; height: 5px; }
+.proc .bar > i { background: var(--ink); opacity: .6; }
 .authnote { margin-top: 10px; font-size: 13px; color: var(--muted); }
 .authnote:empty { display: none; }
 .authnote.warn { color: var(--warn); }
@@ -219,6 +239,7 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
         <div class="row"><span data-i18n="memGPU"></span><span class="num" id="v-comfyui">—</span></div>
         <div class="bar"><i id="m-comfyui"></i></div>
       </div>
+      <div class="authnote" id="u-comfyui"></div>
     </article>
     <article class="panel llama" id="p-llama" data-state="idle">
       <header><h2>llama.cpp</h2><span class="badge" id="b-llama">…</span></header>
@@ -229,6 +250,9 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
         <div class="row"><span data-i18n="memGPU"></span><span class="num" id="v-llama">—</span></div>
         <div class="bar"><i id="m-llama"></i></div>
       </div>
+      <div class="authnote" id="u-llama"></div>
+      <div class="ctxbox" id="c-llama"></div>
+      <div class="ctxbox" id="pc-llama"></div>
     </article>
   </div>
 
@@ -240,6 +264,7 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
   <section>
     <h2 data-i18n="memHeading"></h2>
     <div class="mem" id="mem"></div>
+    <div class="memx" id="memx"></div>
   </section>
 
   <section>
@@ -298,12 +323,25 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
       up: 'up · {ms} ms', down: 'unavailable',
       authError: 'llama-server rejects the proxy key', authErrorHint: 'Check llama.api_key in config.yaml: it must match llama-server --api-key.',
       authClient: 'Access: an API key is required from clients', authProxy: 'Access: no key required here; the proxy adds its own to llama-server (keep the port behind a firewall)',
+      rHold: 'llama is keeping the GPU to preserve its context cache; at most {d} more',
+      rHold0: 'llama is keeping the GPU to preserve its context cache',
+      rSlot: 'waiting for a free slot of the model', rDrain: 'waiting for running llama requests to finish',
+      rMem: 'low free RAM: waiting for it to recover',
+      unitMem: 'process RAM: {v}', holdLeft: 'keeping the GPU for its cache for {d} more',
+      ctxHeading: 'Context in cache (by latest requests)',
+      persistHeading: 'Cache on disk',
+      persistNone: 'No snapshots yet',
+      persistEvents: 'Recent events',
+      cacheKey: 'cache key',
+      memTrend: 'Free RAM, last {m} min', memMinLbl: 'min {v}', memNowLbl: 'now {v}',
+      memTop: 'Heaviest processes', inContainer: 'container',
       qHeading: 'Queue', qNone: 'No tasks right now.',
       stRunning: 'Running', stPreparing: 'Switching', stWaiting: 'Waiting', stQueued: 'In queue',
       qWaitingFor: 'waiting {d}', qRunningFor: 'running {d}', kb: 'KB', mb: 'MB',
       qRemove: 'Remove', qStop: 'Stop',
       appBrowser: 'browser', thinking: 'thinking: ',
       qConfirmStop: 'Stop the running request? The client will get an interrupted response.',
+      qConfirmStopComfy: 'Interrupt the running ComfyUI generation? The result will not be produced.',
       qFailed: 'Could not remove the task: ',
       other: 'Русский',
       nouns: { tasks: ['task', 'tasks'], requests: ['request', 'requests'], tokens: ['token', 'tokens'] }
@@ -337,12 +375,25 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
       up: 'работает · {ms} мс', down: 'недоступен',
       authError: 'llama-server не принимает ключ прокси', authErrorHint: 'Проверьте llama.api_key в config.yaml: он должен совпадать с --api-key у llama-server.',
       authClient: 'Доступ: от клиентов требуется API-ключ', authProxy: 'Доступ: ключ здесь не нужен, прокси сам подставляет свой для llama-server (держите порт за файрволом)',
+      rHold: 'llama держит GPU ради кэша контекста; не дольше {d}',
+      rHold0: 'llama держит GPU ради кэша контекста',
+      rSlot: 'ждёт свободный слот модели', rDrain: 'ждёт, пока завершатся идущие запросы llama',
+      rMem: 'мало свободной ОЗУ: ждёт, пока освободится',
+      unitMem: 'ОЗУ процессов: {v}', holdLeft: 'держит GPU ради кэша ещё {d}',
+      ctxHeading: 'Контекст в кэше (по последним запросам)',
+      persistHeading: 'Кэш на диске',
+      persistNone: 'Снимков пока нет',
+      persistEvents: 'Последние события',
+      cacheKey: 'ключ кэша',
+      memTrend: 'Свободная ОЗУ за {m} мин', memMinLbl: 'мин. {v}', memNowLbl: 'сейчас {v}',
+      memTop: 'Самые тяжёлые процессы', inContainer: 'контейнер',
       qHeading: 'Очередь', qNone: 'Сейчас задач нет.',
       stRunning: 'Идёт', stPreparing: 'Переключение', stWaiting: 'Ждёт', stQueued: 'В очереди',
       qWaitingFor: 'ждёт {d}', qRunningFor: 'идёт {d}', kb: 'КБ', mb: 'МБ',
       qRemove: 'Убрать', qStop: 'Остановить',
       appBrowser: 'браузер', thinking: 'рассуждает: ',
       qConfirmStop: 'Остановить идущий запрос? Клиент получит оборванный ответ.',
+      qConfirmStopComfy: 'Прервать идущую генерацию ComfyUI? Результата не будет.',
       qFailed: 'Не удалось снять задачу: ',
       other: 'English',
       nouns: { tasks: ['задача', 'задачи', 'задач'], requests: ['запрос', 'запроса', 'запросов'], tokens: ['токен', 'токена', 'токенов'] }
@@ -398,6 +449,7 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
   }
 
   function render(d) {
+    window.__persist = d.persist || null;
     var act = d.active || {};
     var who = act.service ? NAMES[act.service] : '';
 
@@ -437,6 +489,7 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
     panel('comfyui', d.comfyui, scale, d);
     panel('llama', d.llama, scale, d);
     memory(d);
+    memExtra(d);
     services(d.services || []);
     renderQueue(d);
 
@@ -488,6 +541,13 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
     det.appendChild(line);
     if (small.textContent) det.appendChild(small);
 
+    // ОЗУ процессов юнита и остаток удержания llama ради кэша
+    var un = $('u-' + key), extra = [];
+    if (b.unit_mb) extra.push(tr('unitMem', { v: fmtMB(b.unit_mb) }));
+    if (key === 'llama' && b.hold_left_sec > 0) extra.push(tr('holdLeft', { d: fmtDur(b.hold_left_sec) }));
+    un.textContent = extra.join(' · ');
+    if (key === 'llama') renderCtx(b.contexts || []);
+    if (key === 'llama') renderPersist(window.__persist);
     if (key === 'llama') {
       speed(b.speed, b.inflight || 0);
       var an = $('a-llama');
@@ -537,10 +597,19 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
   // ---- queue ----
   var queueSig = '';
   function fmtSize(kb) { return kb >= 1024 ? (kb / 1024).toFixed(1) + ' ' + tr('mb') : kb + ' ' + tr('kb'); }
+  function reasonText(t) {
+    switch (t.reason) {
+      case 'hold': return t.reason_sec > 0 ? tr('rHold', { d: fmtDur(t.reason_sec) }) : tr('rHold0');
+      case 'slot': return tr('rSlot');
+      case 'drain': return tr('rDrain');
+      case 'mem': return tr('rMem');
+    }
+    return '';
+  }
   function ageText(t) { return tr(t.state === 'running' ? 'qRunningFor' : 'qWaitingFor', { d: fmtDur(t.age_sec) }); }
 
   function cancelTask(t, btn) {
-    if (t.state === 'running' && !confirm(tr('qConfirmStop'))) return;
+    if (t.state === 'running' && !confirm(tr(t.service === 'comfyui' ? 'qConfirmStopComfy' : 'qConfirmStop'))) return;
     btn.disabled = true;
     fetch('/api/queue/cancel', {
       method: 'POST',
@@ -572,7 +641,7 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
 
         var main = document.createElement('div');
         var name = document.createElement('div'); name.className = 'qname';
-        name.textContent = NAMES[t.service] + (t.model ? ' · ' + t.model : '');
+        name.textContent = NAMES[t.service] + (t.model ? ' · ' + t.model : '') + (t.cache_key ? ' · ' + tr('cacheKey') + ': ' + t.cache_key : '');
         var meta = document.createElement('div'); meta.className = 'qmeta';
         var parts = [];
         if (t.client_name && t.client) parts.push(t.client_name + ' (' + t.client + ')');
@@ -585,6 +654,8 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
         var age = document.createElement('span'); age.id = 'age-' + t.id; age.className = 'num'; age.textContent = ageText(t);
         meta.appendChild(age);
         main.appendChild(name); main.appendChild(meta);
+        var rs = document.createElement('div'); rs.id = 'rs-' + t.id; rs.className = 'qreason';
+        main.appendChild(rs);
         var txt = document.createElement('div'); txt.id = 'txt-' + t.id; txt.className = 'qtext';
         main.appendChild(txt);
 
@@ -603,12 +674,114 @@ footer button { background: none; border: 0; color: inherit; font: inherit; curs
       var el = document.getElementById('age-' + t.id);
       if (el) el.textContent = ageText(t);
       // Живой текст обновляем на месте, не перестраивая строку (иначе кнопка «дрожала» бы).
+      var rsEl = document.getElementById('rs-' + t.id);
+      if (rsEl) rsEl.textContent = reasonText(t);
       var tx = document.getElementById('txt-' + t.id);
       if (tx) {
         tx.textContent = t.text ? (t.thinking ? tr('thinking') : '') + t.text : '';
         tx.className = 'qtext' + (t.thinking ? ' thinking' : '');
       }
     });
+  }
+
+  // ---- context in llama's cache ----
+  function renderCtx(list) {
+    var box = $('c-llama');
+    box.textContent = '';
+    if (!list.length) return;
+    var h = document.createElement('h3'); h.textContent = tr('ctxHeading'); box.appendChild(h);
+    var models = {};
+    list.forEach(function (c) { models[c.model] = 1; });
+    var several = Object.keys(models).length > 1;
+    list.forEach(function (c) {
+      var row = document.createElement('div'); row.className = 'ctxrow';
+      var who = document.createElement('span'); who.className = 'who';
+      var label = c.client_name ? c.client_name : (c.client || '');
+      who.textContent = (label || '?') + (several ? ' · ' + c.model : '');
+      var val = document.createElement('span'); val.className = 'val num';
+      var n = c.tokens.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US') + ' ' + noun('tokens', c.tokens);
+      val.textContent = n + (c.size_mb != null ? ' ≈ ' + fmtMB(c.size_mb) : '') + ' · ' + ago(c.age_sec);
+      row.appendChild(who); row.appendChild(val);
+      box.appendChild(row);
+    });
+  }
+
+  // ---- context snapshots on disk (persist.go) ----
+  function renderPersist(p) {
+    var box = $('pc-llama');
+    if (!box) return;
+    box.textContent = '';
+    if (!p) return;
+    var h = document.createElement('h3'); h.textContent = tr('persistHeading'); box.appendChild(h);
+    var snaps = p.snapshots || [];
+    if (!snaps.length) {
+      var none = document.createElement('div'); none.className = 'val'; none.textContent = tr('persistNone'); box.appendChild(none);
+    }
+    snaps.forEach(function (s) {
+      var row = document.createElement('div'); row.className = 'ctxrow';
+      var who = document.createElement('span'); who.className = 'who'; who.textContent = s.key + ' · ' + s.model;
+      var val = document.createElement('span'); val.className = 'val num';
+      val.textContent = s.tokens.toLocaleString(lang === 'ru' ? 'ru-RU' : 'en-US') + ' ' + noun('tokens', s.tokens) + ' ≈ ' + fmtMB(s.size_mb) + ' · ' + ago(s.age_sec);
+      row.appendChild(who); row.appendChild(val); box.appendChild(row);
+    });
+    var evs = (p.events || []).slice(0, 5);
+    if (evs.length) {
+      var h2 = document.createElement('h3'); h2.style.marginTop = '10px'; h2.textContent = tr('persistEvents'); box.appendChild(h2);
+      evs.forEach(function (e) {
+        var row = document.createElement('div'); row.className = 'ctxrow';
+        var who = document.createElement('span'); who.className = 'who'; who.textContent = e.text;
+        var val = document.createElement('span'); val.className = 'val num'; val.textContent = ago(e.age_sec);
+        row.appendChild(who); row.appendChild(val); box.appendChild(row);
+      });
+    }
+  }
+
+  // ---- memory: trend and heaviest processes ----
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function memExtra(d) {
+    var box = $('memx');
+    box.textContent = '';
+    var hist = d.mem_history || [];
+    if (hist.length >= 3) {
+      var col = document.createElement('div');
+      var minutes = Math.max(1, Math.round(hist.length * (d.mem_history_step_sec || 5) / 60));
+      var h = document.createElement('h3'); h.textContent = tr('memTrend', { m: minutes }); col.appendChild(h);
+      var W = 300, H = 56, lo = Math.min.apply(null, hist), hi = Math.max.apply(null, hist);
+      var top = Math.max(hi, d.mem_total_mb ? Math.min(d.mem_total_mb, hi * 1.2) : hi, 1);
+      var svg = document.createElementNS(SVGNS, 'svg');
+      svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H); svg.setAttribute('preserveAspectRatio', 'none');
+      svg.setAttribute('class', 'spark'); svg.setAttribute('aria-hidden', 'true');
+      var base = document.createElementNS(SVGNS, 'line');
+      base.setAttribute('x1', 0); base.setAttribute('x2', W); base.setAttribute('y1', H - 1); base.setAttribute('y2', H - 1);
+      svg.appendChild(base);
+      var pts = hist.map(function (v, i) {
+        return (i * W / (hist.length - 1)).toFixed(1) + ',' + (H - 3 - (v / top) * (H - 6)).toFixed(1);
+      }).join(' ');
+      var pl = document.createElementNS(SVGNS, 'polyline'); pl.setAttribute('points', pts); svg.appendChild(pl);
+      col.appendChild(svg);
+      var cap = document.createElement('div'); cap.className = 'sparkcap num';
+      var a = document.createElement('span'); a.textContent = tr('memMinLbl', { v: fmtMB(lo) });
+      var b = document.createElement('span'); b.textContent = tr('memNowLbl', { v: fmtMB(hist[hist.length - 1]) });
+      cap.appendChild(a); cap.appendChild(b); col.appendChild(cap);
+      box.appendChild(col);
+    }
+    var procs = d.mem_top || [];
+    if (procs.length) {
+      var col2 = document.createElement('div');
+      var h2 = document.createElement('h3'); h2.textContent = tr('memTop'); col2.appendChild(h2);
+      var max = Math.max.apply(null, procs.map(function (p) { return p.mb; })) || 1;
+      procs.forEach(function (p) {
+        var row = document.createElement('div'); row.className = 'proc';
+        var nm = document.createElement('span'); nm.className = 'nm';
+        nm.textContent = p.name + (p.unit ? ' · ' + p.unit.replace(/\.service$/, '') : '') + (p.container ? ' · ' + tr('inContainer') : '');
+        var sz = document.createElement('span'); sz.className = 'sz num'; sz.textContent = fmtMB(p.mb);
+        var bar = document.createElement('div'); bar.className = 'bar';
+        var i = document.createElement('i'); i.style.width = Math.max(2, (p.mb / max) * 100) + '%'; bar.appendChild(i);
+        row.appendChild(nm); row.appendChild(sz); row.appendChild(bar);
+        col2.appendChild(row);
+      });
+      box.appendChild(col2);
+    }
   }
 
   function meterRow(label, valueText, pct, level) {
